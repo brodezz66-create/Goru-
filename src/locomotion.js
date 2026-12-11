@@ -1,102 +1,142 @@
 import * as THREE from 'three';
 import { CONFIG } from './config.js';
 
-// Original hand-driven locomotion. The rig (head + hands) is never rotated, so there is
-// no forced camera rotation. Hands are spheres; when one touches a surface, the body moves
-// opposite to the hand's motion (push off / pull along), and that motion becomes momentum.
+// Original contact-based locomotion for GORU. All lengths are in metres.
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const skin = 0.008;
+const scratch = new THREE.Vector3();
+const sample = new THREE.Vector3();
+const hit = { normal: new THREE.Vector3(), depth: 0 };
 
-const _n = new THREE.Vector3(), _hw = new THREE.Vector3(), _move = new THREE.Vector3();
-const _t = new THREE.Vector3(), _drive = new THREE.Vector3(), _bounce = new THREE.Vector3();
-const _target = new THREE.Vector3();
-const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+function sphereBox(p, r, b, out) {
+  const n = out.normal;
+  n.set(p.x - clamp(p.x, b.min.x, b.max.x),
+        p.y - clamp(p.y, b.min.y, b.max.y),
+        p.z - clamp(p.z, b.min.z, b.max.z));
+  const d2 = n.lengthSq();
+  if (d2 > r*r) return false;
+  if (d2 > 1e-10) {
+    const d = Math.sqrt(d2);
+    n.divideScalar(d); out.depth = r-d; return true;
+  }
+  const faces = [p.x-b.min.x,b.max.x-p.x,p.y-b.min.y,b.max.y-p.y,p.z-b.min.z,b.max.z-p.z];
+  let k = 0;
+  for (let i=1;i<6;i++) if (faces[i] < faces[k]) k=i;
+  n.set(0,0,0); n.setComponent(Math.floor(k/2), k%2 ? 1 : -1);
+  out.depth = r+faces[k]; return true;
+}
 
-// Sphere vs axis-aligned box. Fills hit.normal / hit.depth.
-function sphereVsBox(p, r, b, hit) {
-  _n.set(p.x - clamp(p.x, b.min.x, b.max.x), p.y - clamp(p.y, b.min.y, b.max.y), p.z - clamp(p.z, b.min.z, b.max.z));
-  const d2 = _n.lengthSq();
-  if (d2 > r * r) return false;
-  if (d2 > 1e-10) { const d = Math.sqrt(d2); hit.normal.copy(_n).divideScalar(d); hit.depth = r - d; return true; }
-  const f = [[p.x - b.min.x, -1, 0, 0], [b.max.x - p.x, 1, 0, 0], [p.y - b.min.y, 0, -1, 0],
-             [b.max.y - p.y, 0, 1, 0], [p.z - b.min.z, 0, 0, -1], [b.max.z - p.z, 0, 0, 1]];
-  let best = f[0];
-  for (const e of f) if (e[0] < best[0]) best = e;
-  hit.normal.set(best[1], best[2], best[3]); hit.depth = best[0] + r; return true;
+// Sample a hand's path, rather than testing only its endpoint. This reduces
+// missed contacts with thin surfaces at typical headset tracking speeds.
+function firstContact(from, to, radius, boxes, result) {
+  const steps = Math.min(40, Math.max(1, Math.ceil(from.distanceTo(to) / Math.max(radius*0.5, 0.015))));
+  for (let i=1;i<=steps;i++) {
+    sample.copy(from).lerp(to, i/steps);
+    for (const b of boxes) {
+      if (!sphereBox(sample, radius+skin, b, hit)) continue;
+      // An outward-moving hand should release rather than stay stuck.
+      scratch.subVectors(to, from);
+      if (scratch.dot(hit.normal) > skin && hit.depth <= skin*2) continue;
+      result.point.copy(sample).addScaledVector(hit.normal, hit.depth);
+      result.normal.copy(hit.normal); result.box=b;
+      return true;
+    }
+  }
+  return false;
 }
 
 export class Locomotion {
   constructor(rig, camera, grips, colliders) {
-    this.rig = rig; this.camera = camera; this.colliders = colliders;
-    this.vel = new THREE.Vector3();
-    this.hit = { normal: new THREE.Vector3(), depth: 0 };
-    this.hands = grips.map(grip => ({ grip, prev: null, touching: false }));
+    this.rig=rig; this.camera=camera; this.colliders=colliders;
+    this.vel=new THREE.Vector3();
+    this.hands=grips.map(grip=>({grip, prev:null, point:new THREE.Vector3(), target:new THREE.Vector3(), touching:false,
+      contact:{point:new THREE.Vector3(),normal:new THREE.Vector3(),box:null}}));
+    this.before=new THREE.Vector3(); this.correction=new THREE.Vector3();
+    this.delta=new THREE.Vector3(); this.tangent=new THREE.Vector3(); this.head=new THREE.Vector3();
     this.respawn();
   }
-
   respawn() {
-    const M = CONFIG.movement;
-    this.rig.position.set(M.spawnX, M.spawnY, M.spawnZ);
-    this.vel.set(0, 0, 0);
-    this.hands.forEach(h => (h.prev = null));
+    const m=CONFIG.movement;
+    this.rig.position.set(m.spawnX,m.spawnY,m.spawnZ);
+    this.vel.set(0,0,0);
+    for (const h of this.hands) {h.prev=null;h.touching=false;}
   }
-
-  collideHead() {
-    const M = CONFIG.movement;
+  // The rig origin represents the tracking-space floor. Do not let gravity
+  // sink it through a walkable surface, including when hands are off the floor.
+  supportFloor(oldY) {
+    const p=this.rig.position, c=this.camera.position;
+    let top=-Infinity;
     for (const b of this.colliders) {
-      _hw.addVectors(this.rig.position, this.camera.position);
-      if (!sphereVsBox(_hw, M.headRadius, b, this.hit)) continue;
-      const n = this.hit.normal;
-      this.rig.position.addScaledVector(n, Math.min(this.hit.depth, M.maxFramePush));
-      const vn = this.vel.dot(n);
-      if (vn < 0) this.vel.addScaledVector(n, -vn);
+      if (p.x+c.x < b.min.x || p.x+c.x > b.max.x || p.z+c.z < b.min.z || p.z+c.z > b.max.z) continue;
+      if (oldY >= b.max.y-skin && p.y <= b.max.y && b.max.y>top) top=b.max.y;
+    }
+    if (top===-Infinity) return false;
+    p.y=top; if (this.vel.y<0) this.vel.y=0; return true;
+  }
+  collideHead() {
+    const m=CONFIG.movement;
+    for (let i=0;i<2;i++) for (const b of this.colliders) {
+      this.head.addVectors(this.rig.position,this.camera.position);
+      if (!sphereBox(this.head,m.headRadius,b,hit)) continue;
+      this.rig.position.addScaledVector(hit.normal,Math.min(hit.depth,m.maxFramePush));
+      const vn=this.vel.dot(hit.normal);
+      if (vn<0) this.vel.addScaledVector(hit.normal,-vn);
     }
   }
-
   update(dt) {
-    const M = CONFIG.movement, rig = this.rig, vel = this.vel;
-    dt = Math.min(dt, 0.033);
-    if (dt <= 0) return;
-
-    vel.y -= M.gravity * dt;
-    vel.multiplyScalar(Math.max(0, 1 - M.airDrag * dt));
-    rig.position.addScaledVector(vel, dt);
-    this.collideHead();
-
-    const drive = _drive.set(0, 0, 0), bounce = _bounce.set(0, 0, 0);
-    let touched = 0;
+    if (!Number.isFinite(dt)||dt<=0) return;
+    dt=Math.min(dt,0.033);
+    const m=CONFIG.movement,p=this.rig.position,v=this.vel;
+    this.before.copy(p);
+    v.y-=m.gravity*dt;
+    v.multiplyScalar(Math.exp(-Math.max(0,m.airDrag)*dt));
+    p.addScaledVector(v,dt);
+    const grounded=this.supportFloor(this.before.y);
+    this.correction.set(0,0,0);
+    let contacts=0;
     for (const h of this.hands) {
-      const cur = h.grip.position; // local to rig
-      h.touching = false;
-      if (!h.grip.visible) { h.prev = null; continue; } // controller not tracked
-      if (!h.prev) { h.prev = cur.clone(); continue; }
-      _move.subVectors(cur, h.prev);
+      const cur=h.grip.position;
+      if (!h.grip.visible) {h.prev=null;h.touching=false;continue;}
+      h.target.addVectors(p,cur);
+      if (!h.prev || h.prev.distanceTo(cur)>0.5) {
+        h.prev=cur.clone(); h.point.copy(h.target); h.touching=false;continue;
+      }
       h.prev.copy(cur);
-      const glitch = _move.length() > 0.5; // tracking jump: never turn it into motion
-
-      for (const b of this.colliders) {
-        _hw.addVectors(rig.position, cur);
-        if (!sphereVsBox(_hw, M.handRadius, b, this.hit)) continue;
-        const n = this.hit.normal;
-        h.touching = true; touched++;
-        rig.position.addScaledVector(n, Math.min(this.hit.depth, M.maxFramePush)); // hand never sinks in
-        if (glitch) continue;
-        const into = Math.max(0, -_move.dot(n));
-        // hand sliding along the surface pulls the body the other way (wall climbing)
-        _t.copy(_move).addScaledVector(n, -_move.dot(n)).multiplyScalar(-b.friction * M.pushStrength);
-        rig.position.add(_t);
-        drive.addScaledVector(n, into * M.pushStrength).add(_t);
-        if (b.bounce > 0) bounce.addScaledVector(n, (b.bounce * into) / dt);
-        const vn = vel.dot(n);
-        if (vn < 0) vel.addScaledVector(n, -vn);
+      const contact=h.contact;
+      h.touching=firstContact(h.point,h.target,m.handRadius,this.colliders,contact);
+      if (!h.touching) continue;
+      this.delta.subVectors(h.target,contact.point);
+      const n=contact.normal;
+      const inward=Math.min(0,this.delta.dot(n));
+      this.tangent.copy(this.delta).addScaledVector(n,-this.delta.dot(n));
+      // One contact pulls the player opposite hand travel. Two contacts are
+      // averaged instead of doubling the movement impulse.
+      this.correction.addScaledVector(n,-inward);
+      this.correction.addScaledVector(this.tangent,-clamp(contact.box.friction,0,1)*clamp(m.pushStrength,0,1.2));
+      contacts++;
+    }
+    if (contacts) {
+      this.correction.divideScalar(contacts);
+      this.correction.clampLength(0,Math.min(m.maxFramePush,m.maxSpeed*dt));
+      p.add(this.correction);
+    }
+    this.collideHead();
+    this.supportFloor(this.before.y);
+    if (contacts) {
+      this.delta.subVectors(p,this.before).divideScalar(dt).clampLength(0,m.maxSpeed);
+      const response=1-Math.pow(1-clamp(m.velocitySmoothing,0.01,0.99),dt*72);
+      v.lerp(this.delta,response);
+    } else if (grounded) {
+      const decay=Math.exp(-4*dt);v.x*=decay;v.z*=decay;
+    }
+    // Keep a collision-resolved hand position for the next swept test.
+    for (const h of this.hands) if (h.prev) {
+      h.point.addVectors(p,h.grip.position);
+      for (const b of this.colliders) if (sphereBox(h.point,m.handRadius,b,hit)) {
+        h.point.addScaledVector(hit.normal,hit.depth+skin);
       }
     }
-
-    if (touched) {
-      _target.copy(drive).divideScalar(dt);
-      if (_target.length() > M.maxSpeed) _target.setLength(M.maxSpeed);
-      vel.lerp(_target, M.velocitySmoothing);
-      vel.add(bounce);
-    }
-    if (vel.length() > M.maxSpeed) vel.setLength(M.maxSpeed);
-    if (rig.position.y < M.fallResetY) this.respawn();
+    v.clampLength(0,m.maxSpeed);
+    if (p.y<m.fallResetY) this.respawn();
   }
 }
