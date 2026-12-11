@@ -10,6 +10,7 @@ const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
 document.body.appendChild(renderer.domElement);
 document.body.appendChild(VRButton.createButton(renderer));
 
@@ -33,10 +34,22 @@ const grips = [0, 1].map(i => {
 const colliders = buildWorld(scene);
 const loco = new Locomotion(rig, camera, grips, colliders);
 
-let last = 0;
-renderer.setAnimationLoop(t => {
-  loco.update((t - last) / 1000);
-  last = t;
+let last = null;
+const trackedHead = new THREE.Vector3();
+renderer.xr.addEventListener('sessionstart', () => { last = null; });
+renderer.xr.addEventListener('sessionend', () => { last = null; loco.endXR(); });
+renderer.setAnimationLoop((t, frame) => {
+  if (renderer.xr.isPresenting && frame) {
+    const space = renderer.xr.getReferenceSpace();
+    const pose = space && frame.getViewerPose(space);
+    if (pose) {
+      const h = pose.transform.position;
+      trackedHead.set(h.x, h.y, h.z);
+      if (!loco.calibrated) loco.beginXR(trackedHead);
+      else if (last !== null) loco.update((t-last)/1000, trackedHead);
+      last = t;
+    } else { last = null; }
+  }
   renderer.render(scene, camera);
 });
 

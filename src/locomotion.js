@@ -53,38 +53,52 @@ export class Locomotion {
       contact:{point:new THREE.Vector3(),normal:new THREE.Vector3(),box:null}}));
     this.before=new THREE.Vector3(); this.correction=new THREE.Vector3();
     this.delta=new THREE.Vector3(); this.tangent=new THREE.Vector3(); this.head=new THREE.Vector3();
+    this.trackedHead=new THREE.Vector3();
+    this.floorOffset=0;
+    this.calibrated=false;
     this.respawn();
   }
   respawn() {
     const m=CONFIG.movement;
-    this.rig.position.set(m.spawnX,m.spawnY,m.spawnZ);
+    this.rig.position.set(m.spawnX,m.spawnY+this.floorOffset,m.spawnZ);
     this.vel.set(0,0,0);
     for (const h of this.hands) {h.prev=null;h.touching=false;}
   }
-  // The rig origin represents the tracking-space floor. Do not let gravity
-  // sink it through a walkable surface, including when hands are off the floor.
+  // Calibrate once per XR session from the actual viewer pose, not the flat camera.
+  // The virtual gorilla has a lower eye height than a standing human.
+  beginXR(head) {
+    this.trackedHead.copy(head);
+    this.floorOffset=Math.min(0, Math.max(-0.95, 0.95-head.y));
+    this.calibrated=true;
+    this.respawn();
+  }
+  endXR() {
+    this.floorOffset=0; this.calibrated=false; this.respawn();
+  }
   supportFloor(oldY) {
-    const p=this.rig.position, c=this.camera.position;
+    const p=this.rig.position,c=this.trackedHead;
     let top=-Infinity;
+    const oldFoot=oldY-this.floorOffset, foot=p.y-this.floorOffset;
     for (const b of this.colliders) {
       if (p.x+c.x < b.min.x || p.x+c.x > b.max.x || p.z+c.z < b.min.z || p.z+c.z > b.max.z) continue;
-      if (oldY >= b.max.y-skin && p.y <= b.max.y && b.max.y>top) top=b.max.y;
+      if (oldFoot >= b.max.y-skin && foot <= b.max.y && b.max.y>top) top=b.max.y;
     }
     if (top===-Infinity) return false;
-    p.y=top; if (this.vel.y<0) this.vel.y=0; return true;
+    p.y=top+this.floorOffset; if (this.vel.y<0) this.vel.y=0; return true;
   }
   collideHead() {
     const m=CONFIG.movement;
     for (let i=0;i<2;i++) for (const b of this.colliders) {
-      this.head.addVectors(this.rig.position,this.camera.position);
+      this.head.addVectors(this.rig.position,this.trackedHead);
       if (!sphereBox(this.head,m.headRadius,b,hit)) continue;
       this.rig.position.addScaledVector(hit.normal,Math.min(hit.depth,m.maxFramePush));
       const vn=this.vel.dot(hit.normal);
       if (vn<0) this.vel.addScaledVector(hit.normal,-vn);
     }
   }
-  update(dt) {
-    if (!Number.isFinite(dt)||dt<=0) return;
+  update(dt, head) {
+    if (!this.calibrated || !head || !Number.isFinite(dt)||dt<=0) return;
+    this.trackedHead.copy(head);
     dt=Math.min(dt,0.033);
     const m=CONFIG.movement,p=this.rig.position,v=this.vel;
     this.before.copy(p);
@@ -137,6 +151,6 @@ export class Locomotion {
       }
     }
     v.clampLength(0,m.maxSpeed);
-    if (p.y<m.fallResetY) this.respawn();
+    if (p.y-this.floorOffset<m.fallResetY) this.respawn();
   }
 }
